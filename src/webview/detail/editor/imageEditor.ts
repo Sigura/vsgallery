@@ -12,9 +12,9 @@ import { installPasteAndDrop } from './pasteLayer';
 import { clearSelected, Selection, selectionTools, type PreviewTool, type SelectToolName } from './selection';
 import { WetStroke, type WetSettings } from './wetBrush';
 import { CloneSource, CloneStroke } from './cloneTool';
-import { SmartPatcher } from './smartPatch';
+import { SmartPatcher, type PatchOptions } from './smartPatch';
 
-export type ToolName = 'pan' | 'brush' | 'eraser' | 'wet' | 'clone' | 'heal' | 'picker' | 'crop' | 'move' | SelectToolName;
+export type ToolName = 'pan' | 'brush' | 'eraser' | 'wet' | 'clone' | 'patch' | 'picker' | 'crop' | 'move' | SelectToolName;
 
 const PAINT_TOOLS: readonly ToolName[] = ['brush', 'eraser', 'wet', 'clone'];
 
@@ -30,6 +30,7 @@ export interface EditorUiState {
   wet: WetSettings;
   /** Clone stamp copies from the merged visible image instead of the active layer. */
   cloneMerged: boolean;
+  patch: PatchOptions;
 }
 
 export interface EditorHost {
@@ -80,9 +81,9 @@ export class ImageEditor {
   private cursorPos: ImagePoint | undefined;
   private shiftDrag: { x: number; startSize: number; resizing: boolean; p: ImagePoint; ctrl: boolean } | undefined;
   private picking = false;
-  /** Heal stroke being painted or being filled, in document coordinates. */
-  private healPath: ImagePoint[] | undefined;
-  private healDiameter = 0;
+  /** Smart Patch stroke being painted or being filled, in document coordinates. */
+  private patchPath: ImagePoint[] | undefined;
+  private patchDiameter = 0;
   /** Ctrl/Cmd is held: a click with a paint tool picks a colour, shown as an eyedropper cursor. */
   private pickKey = false;
   private beforeShown = false;
@@ -128,6 +129,7 @@ export class ImageEditor {
       tolerance: saved?.tolerance ?? 8,
       wet: { wetness: 0.6, mix: 0.2, ...saved?.wet },
       cloneMerged: saved?.cloneMerged ?? false,
+      patch: { accuracy: 50, patchRadius: 4, ...saved?.patch },
     };
     this.crop = new CropTool(() => this.doc, viewer, () => this.refresh(), this.cropOptions());
     this.moveTool = new MoveTool(
@@ -153,7 +155,7 @@ export class ImageEditor {
       eraser: paint,
       wet: paint,
       clone: paint,
-      heal: this.healTool(),
+      patch: this.patchTool(),
       picker: this.pickerTool(),
       crop: this.crop,
       move: this.moveTool,
@@ -178,7 +180,8 @@ export class ImageEditor {
       this.showBefore(false);
       this.setPickKey(false);
     });
-    this.setTool(this.ui.tool);
+    // A saved tool may no longer exist (e.g. the old Heal tool).
+    this.setTool(this.ui.tool in this.tools ? this.ui.tool : 'pan');
   }
 
   get dirty(): boolean {
@@ -323,7 +326,7 @@ export class ImageEditor {
       i: 'picker',
       r: 'wet',
       s: 'clone',
-      j: 'heal',
+      j: 'patch',
       c: 'crop',
       v: 'move',
       m: 'selRect',
@@ -650,16 +653,16 @@ export class ImageEditor {
       return;
     }
     const p = this.cursorPos;
-    if (this.ui.tool === 'heal') {
-      if (this.healPath) {
+    if (this.ui.tool === 'patch') {
+      if (this.patchPath) {
         ctx.save();
-        traceHealPath(ctx, this.healPath, this.healDiameter * v.scale, (q) => [v.tx + q.x * v.scale, v.ty + q.y * v.scale]);
-        ctx.fillStyle = ctx.strokeStyle = this.patcher.busy ? 'rgba(255, 170, 0, 0.45)' : 'rgba(255, 60, 60, 0.45)';
+        tracePatchPath(ctx, this.patchPath, this.patchDiameter * v.scale, (q) => [v.tx + q.x * v.scale, v.ty + q.y * v.scale]);
+        ctx.fillStyle = ctx.strokeStyle = 'rgba(255, 0, 255, 0.5)';
         ctx.fill();
         ctx.stroke();
         ctx.restore();
       }
-      if (p && !this.healPath) this.drawBrushCursor(ctx, v.tx + p.x * v.scale, v.ty + p.y * v.scale, Math.max(1, (this.diameter() * v.scale) / 2));
+      if (p && !this.patcher.busy) this.drawBrushCursor(ctx, v.tx + p.x * v.scale, v.ty + p.y * v.scale, Math.max(1, (this.diameter() * v.scale) / 2));
       return;
     }
     if (!PAINT_TOOLS.includes(this.ui.tool) || !p) return;
@@ -740,27 +743,27 @@ export class ImageEditor {
     ctx.restore();
   }
 
-  /** Spot healing: paint over a defect; on release the painted area is rebuilt from its surroundings. */
-  private healTool(): ViewerTool {
+  /** Smart Patch: paint a mask over a defect; on release the masked area is rebuilt from its surroundings. */
+  private patchTool(): ViewerTool {
     return {
       cursor: 'none',
       down: (_e, p) => {
-        if (this.doc === undefined || this.healPath) return;
+        if (this.doc === undefined || this.patchPath) return;
         if (this.patcher.busy) {
           this.host.notice('A fill is still running');
           return;
         }
-        this.healDiameter = this.diameter();
-        this.healPath = [p];
+        this.patchDiameter = this.diameter();
+        this.patchPath = [p];
         this.viewer.requestDraw();
       },
       move: (_e, pts) => {
         this.cursorPos = pts.at(-1);
-        if (this.healPath && this.patcher.busy === false) this.healPath.push(...pts);
+        if (this.patchPath && this.patcher.busy === false) this.patchPath.push(...pts);
         this.viewer.requestDraw();
       },
       up: () => {
-        if (this.healPath && this.patcher.busy === false) void this.heal(this.healPath, this.healDiameter);
+        if (this.patchPath && this.patcher.busy === false) void this.smartPatch(this.patchPath, this.patchDiameter);
       },
       hover: (p) => {
         this.cursorPos = p;
@@ -769,7 +772,7 @@ export class ImageEditor {
     };
   }
 
-  private async heal(path: ImagePoint[], diameter: number): Promise<void> {
+  private async smartPatch(path: ImagePoint[], diameter: number): Promise<void> {
     const doc = this.doc;
     const r = diameter / 2;
     const x0 = Math.max(0, Math.floor(Math.min(...path.map((q) => q.x)) - r));
@@ -777,15 +780,15 @@ export class ImageEditor {
     const x1 = Math.min(doc?.width ?? 0, Math.ceil(Math.max(...path.map((q) => q.x)) + r));
     const y1 = Math.min(doc?.height ?? 0, Math.ceil(Math.max(...path.map((q) => q.y)) + r));
     if (doc === undefined || x1 <= x0 || y1 <= y0) {
-      this.healPath = undefined;
+      this.patchPath = undefined;
       this.viewer.requestDraw();
       return;
     }
-    // The mask is rasterized from the same shape as the on-screen preview.
+    // The mask is rasterized from the same shape as the on-screen overlay.
     const w = x1 - x0;
     const h = y1 - y0;
     const ctx = new OffscreenCanvas(w, h).getContext('2d')!;
-    traceHealPath(ctx, path, diameter, (q) => [q.x - x0, q.y - y0]);
+    tracePatchPath(ctx, path, diameter, (q) => [q.x - x0, q.y - y0]);
     ctx.fillStyle = ctx.strokeStyle = '#000';
     ctx.fill();
     ctx.stroke();
@@ -796,19 +799,26 @@ export class ImageEditor {
       bounds: { x: x0, y: y0, w, h },
       has: (x: number, y: number) => x >= x0 && y >= y0 && x < x1 && y < y1 && mask[(y - y0) * w + (x - x0)] === 1,
     };
-    this.host.notice('Healing…');
+    const tool = this.tools.patch!;
+    tool.cursor = 'wait';
+    this.viewer.refreshCursor();
     this.viewer.requestDraw();
-    const error = await this.patcher.fill(doc, region, 'Heal');
-    this.healPath = undefined;
-    this.host.notice(error ?? 'Healed from the surroundings');
-    this.refresh();
+    try {
+      const error = await this.patcher.fill(doc, region, this.ui.patch, this.selection.active ? this.selection : undefined);
+      if (error) this.host.notice(error);
+    } finally {
+      tool.cursor = 'none';
+      this.viewer.refreshCursor();
+      this.patchPath = undefined;
+      this.refresh();
+    }
   }
 
   private async smartFill(): Promise<void> {
     const d = this.doc;
     if (!d || this.stroke) return;
     this.host.notice('Filling the selection…');
-    const error = await this.patcher.fill(d, this.selection);
+    const error = await this.patcher.fill(d, this.selection, this.ui.patch, this.selection, 'Fill selection');
     this.host.notice(error ?? 'Filled the selection from its surroundings');
   }
 
@@ -881,10 +891,10 @@ function clampSize(v: number): number {
 }
 
 /**
- * Builds the heal stroke as a path: a round-capped polyline of width `width` (to be stroked) plus a
+ * Builds the Smart Patch stroke as a path: a round-capped polyline of width `width` (to be stroked) plus a
  * disc at each end (to be filled), so a single click also covers a full brush disc.
  */
-function traceHealPath(
+function tracePatchPath(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   path: readonly ImagePoint[],
   width: number,

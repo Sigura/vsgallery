@@ -68,7 +68,7 @@ export class EditorBar {
         <button data-tool="eraser" data-icon="eraser" data-icon-only title="Eraser (E) — Ctrl+click picks the brush colour">Eraser</button>
         <button data-tool="wet" data-icon="wet" data-icon-only title="Wet paint (R) — smudges the existing colours and mixes in the brush colour; Ctrl+click picks a colour">Wet</button>
         <button data-tool="clone" data-icon="clone" data-icon-only title="Clone stamp (S) — Alt+click sets the source">Clone</button>
-        <button data-tool="heal" data-icon="heal" data-icon-only title="Heal (J) — paint over a spot, scratch or watermark; on release it is rebuilt from the surroundings">Heal</button>
+        <button data-tool="patch" data-icon="heal" data-icon-only title="Smart Patch (J) — paint over a spot, scratch or watermark; on release it is rebuilt from the surroundings">Smart Patch</button>
         <button data-tool="picker" data-icon="picker" data-icon-only title="Eyedropper (I)">Picker</button>
         <button data-tool="crop" data-icon="crop" data-icon-only title="Crop (C) — Enter applies, Esc cancels">Crop</button>
         <button data-tool="move" data-icon="move" data-icon-only title="Move layer (V) — drag to move, corner handles scale (Shift keeps the ratio), arrow keys nudge. Ctrl+V or drop an image file to add a layer">Move</button>
@@ -86,7 +86,7 @@ export class EditorBar {
         <button data-k="selAll" data-icon="selAll" title="Select all (Ctrl+A)">All</button>
         <button data-k="selNone" data-icon="selNone" title="Deselect (Esc or Ctrl+D)">Deselect</button>
       </div>
-      <div class="opts" data-for="brush eraser wet clone heal">
+      <div class="opts" data-for="brush eraser wet clone patch">
         <label title="Brush size ([ and ])">Size <input data-k="size" type="range" min="1" max="500"></label>
         <span data-k="sizeInfo" class="info"></span>
         <select data-k="sizeMode" title="Screen px: the brush keeps its size on screen at any zoom">
@@ -109,6 +109,10 @@ export class EditorBar {
       <div class="opts" data-for="clone">
         <label title="Copy from the visible image instead of the active layer"><input data-k="cloneMerged" type="checkbox"> Sample merged</label>
         <span class="info">Alt+click sets the source</span>
+      </div>
+      <div class="opts" data-for="patch">
+        <label title="How far around the painted area to look for replacement content">Accuracy <span class="info">low/fast</span><input data-k="patchAccuracy" type="range" min="0" max="100" step="25"><span class="info">high/slow</span></label>
+        <label title="Patch radius in pixels: the scale of the structure that is reproduced">Patch radius <input data-k="patchRadius" type="number" min="2" max="8" step="1"></label>
       </div>
       <div class="opts" data-for="brush picker wet">
         <input data-k="color" type="color" title="Brush colour">
@@ -215,6 +219,16 @@ export class EditorBar {
         h.persist();
       });
     }
+    input('patchAccuracy').addEventListener('input', () => {
+      ui.patch.accuracy = Number(input('patchAccuracy').value);
+      h.persist();
+    });
+    input('patchRadius').addEventListener('change', () => {
+      const v = Number(input('patchRadius').value);
+      ui.patch.patchRadius = Number.isFinite(v) ? Math.max(2, Math.min(8, Math.round(v))) : 4;
+      h.persist();
+      h.refresh();
+    });
     input('cloneMerged').addEventListener('change', () => {
       ui.cloneMerged = input('cloneMerged').checked;
       h.persist();
@@ -267,6 +281,8 @@ export class EditorBar {
     set('wetness', String(Math.round(ui.wet.wetness * 100)));
     set('mix', String(Math.round(ui.wet.mix * 100)));
     (el.cloneMerged as HTMLInputElement).checked = ui.cloneMerged;
+    set('patchAccuracy', String(ui.patch.accuracy));
+    set('patchRadius', String(ui.patch.patchRadius));
     el.recent.replaceChildren(
       ...ui.recent.map((c) => {
         const s = document.createElement('span');

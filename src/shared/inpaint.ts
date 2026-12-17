@@ -1,20 +1,122 @@
 /**
- * Exemplar-based inpainting (multi-scale PatchMatch with patch voting, after Wexler et al. 2007):
- * hole pixels are rebuilt from patches found elsewhere in the image, coarse to fine.
+ * Content-aware fill by multi-scale PatchMatch (Barnes et al., SIGGRAPH 2009) with patch voting
+ * (expectation maximization): masked pixels are rebuilt from patches of the unmasked surroundings,
+ * coarse to fine.
  */
 
 export interface InpaintOptions {
-  /** Patch radius; patches are (2r+1)². */
+  /** Patches are (2r+1)². */
   patchRadius?: number;
   seed?: number;
 }
 
+export interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const MAX_DIST = 65535;
+const CHANNELS = 4;
+const MAX_PIXEL_SSD = CHANNELS * 255 * 255;
+
+/** Vote weight by normalised patch distance: 0.5 − 0.5·tanh(k·(d − 0.1)), with weight(0) = 0.999. */
+const SIMILARITY = (() => {
+  const k = Math.atanh(0.998) / 0.1;
+  const t = new Float64Array(MAX_DIST + 1);
+  for (let i = 0; i <= MAX_DIST; i++) t[i] = 0.5 - 0.5 * Math.tanh(k * (i / MAX_DIST - 0.1));
+  return t;
+})();
+
 interface Level {
   w: number;
   h: number;
-  /** RGBA as floats. */
   img: Float32Array;
-  hole: Uint8Array;
+  mask: Uint8Array;
+  /** Summed-area table of `mask`, (w+1)×(h+1). */
+  sat: Int32Array;
+}
+
+function makeLevel(w: number, h: number, img: Float32Array, mask: Uint8Array): Level {
+  const sat = new Int32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      row += mask[y * w + x];
+      sat[(y + 1) * (w + 1) + x + 1] = sat[y * (w + 1) + x + 1] + row;
+    }
+  }
+  return { w, h, img, mask, sat };
+}
+
+/** Masked pixels within the square of radius `r` around (x, y), clipped to the level. */
+function maskedNear(l: Level, x: number, y: number, r: number): number {
+  const x0 = Math.max(0, x - r);
+  const y0 = Math.max(0, y - r);
+  const x1 = Math.min(l.w, x + r + 1);
+  const y1 = Math.min(l.h, y + r + 1);
+  const W = l.w + 1;
+  return l.sat[y1 * W + x1] - l.sat[y0 * W + x1] - l.sat[y1 * W + x0] + l.sat[y0 * W + x0];
+}
+
+function maskedCount(l: Level): number {
+  return l.sat[l.sat.length - 1];
+}
+
+const KERNEL = [1, 3, 3, 1];
+
+/**
+ * Halves the level with a 4×4 binomial filter over the unmasked pixels; a coarse pixel is masked
+ * when most of its filter weight falls on masked pixels.
+ */
+function downsample(l: Level): Level {
+  const w = Math.ceil(l.w / 2);
+  const h = Math.ceil(l.h / 2);
+  const img = new Float32Array(w * h * CHANNELS);
+  const mask = new Uint8Array(w * h);
+  const known = [0, 0, 0, 0];
+  const all = [0, 0, 0, 0];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      known.fill(0);
+      all.fill(0);
+      let wKnown = 0;
+      let wAll = 0;
+      for (let ky = 0; ky < 4; ky++) {
+        const fy = 2 * y - 1 + ky;
+        if (fy < 0 || fy >= l.h) continue;
+        for (let kx = 0; kx < 4; kx++) {
+          const fx = 2 * x - 1 + kx;
+          if (fx < 0 || fx >= l.w) continue;
+          const k = KERNEL[ky] * KERNEL[kx];
+          const i = fy * l.w + fx;
+          for (let c = 0; c < CHANNELS; c++) all[c] += k * l.img[i * CHANNELS + c];
+          wAll += k;
+          if (l.mask[i]) continue;
+          for (let c = 0; c < CHANNELS; c++) known[c] += k * l.img[i * CHANNELS + c];
+          wKnown += k;
+        }
+      }
+      const o = y * w + x;
+      mask[o] = 2 * wKnown < wAll ? 1 : 0;
+      for (let c = 0; c < CHANNELS; c++) img[o * CHANNELS + c] = wKnown ? known[c] / wKnown : all[c] / wAll;
+    }
+  }
+  return makeLevel(w, h, img, mask);
+}
+
+/** Nearest-neighbour field: for each target pixel, the centre of its best source patch and the distance. */
+interface Nnf {
+  w: number;
+  h: number;
+  sx: Int32Array;
+  sy: Int32Array;
+  d: Int32Array;
+}
+
+function newNnf(w: number, h: number): Nnf {
+  return { w, h, sx: new Int32Array(w * h), sy: new Int32Array(w * h), d: new Int32Array(w * h) };
 }
 
 function mulberry32(seed: number): () => number {
@@ -28,346 +130,264 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** Summed-area table of the hole mask, (w+1)×(h+1). */
-function holeIntegral(l: Level): Int32Array {
-  const { w, h, hole } = l;
-  const s = new Int32Array((w + 1) * (h + 1));
-  for (let y = 0; y < h; y++) {
-    let row = 0;
-    for (let x = 0; x < w; x++) {
-      row += hole[y * w + x];
-      s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row;
-    }
-  }
-  return s;
-}
-
-function holesIn(s: Int32Array, w: number, x0: number, y0: number, x1: number, y1: number): number {
-  const W = w + 1;
-  return s[y1 * W + x1] - s[y0 * W + x1] - s[y1 * W + x0] + s[y0 * W + x0];
-}
-
-function holeExtent(l: Level): number {
-  let x0 = l.w;
-  let y0 = l.h;
-  let x1 = -1;
-  let y1 = -1;
-  for (let i = 0; i < l.hole.length; i++) {
-    if (!l.hole[i]) continue;
-    const x = i % l.w;
-    const y = (i - x) / l.w;
-    x0 = Math.min(x0, x);
-    x1 = Math.max(x1, x);
-    y0 = Math.min(y0, y);
-    y1 = Math.max(y1, y);
-  }
-  return x1 < 0 ? 0 : Math.max(x1 - x0, y1 - y0) + 1;
-}
-
-function downsample(l: Level): Level {
-  const w = Math.ceil(l.w / 2);
-  const h = Math.ceil(l.h / 2);
-  const img = new Float32Array(w * h * 4);
-  const hole = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let n = 0;
-      let anyHole = 0;
-      const acc = [0, 0, 0, 0];
-      for (let dy = 0; dy < 2; dy++) {
-        for (let dx = 0; dx < 2; dx++) {
-          const fx = 2 * x + dx;
-          const fy = 2 * y + dy;
-          if (fx >= l.w || fy >= l.h) continue;
-          const i = fy * l.w + fx;
-          if (l.hole[i]) {
-            anyHole = 1;
-            continue;
-          }
-          for (let c = 0; c < 4; c++) acc[c] += l.img[i * 4 + c];
-          n++;
-        }
-      }
-      const o = y * w + x;
-      // Conservative: a coarse pixel touching the hole is hole, so coarse sources are clean.
-      hole[o] = anyHole;
-      if (n) for (let c = 0; c < 4; c++) img[o * 4 + c] = acc[c] / n;
-    }
-  }
-  return { w, h, img, hole };
-}
-
-/** Fills hole pixels layer by layer from the average of their known 8-neighbours. */
-function diffuseFill(l: Level): void {
-  const { w, h, img } = l;
-  const known = new Uint8Array(w * h);
-  let remaining = 0;
-  for (let i = 0; i < w * h; i++) {
-    known[i] = l.hole[i] ? 0 : 1;
-    if (!known[i]) remaining++;
-  }
-  while (remaining) {
-    const ring: number[] = [];
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        if (known[i]) continue;
-        const acc = [0, 0, 0, 0];
-        let n = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const nx = x + dx;
-            const ny = y + dy;
-            if ((dx || dy) && nx >= 0 && ny >= 0 && nx < w && ny < h && known[ny * w + nx]) {
-              for (let c = 0; c < 4; c++) acc[c] += img[(ny * w + nx) * 4 + c];
-              n++;
-            }
-          }
-        }
-        if (n) {
-          for (let c = 0; c < 4; c++) img[i * 4 + c] = acc[c] / n;
-          ring.push(i);
-        }
-      }
-    }
-    if (!ring.length) throw new Error('Nothing to fill from: the selection covers the whole area');
-    for (const i of ring) known[i] = 1;
-    remaining -= ring.length;
-  }
-}
-
-class Solver {
-  readonly valid: Uint8Array;
-  readonly validList: Int32Array;
-  readonly targets: Int32Array;
-  /** Source centre per pixel (-1 where the pixel is not a target). */
-  nnf: Int32Array;
-  readonly dist: Float64Array;
-  private readonly P: number;
+class Matcher {
+  private readonly total: number;
 
   constructor(
-    readonly l: Level,
     private readonly R: number,
     private readonly rand: () => number,
   ) {
-    const { w, h } = l;
-    const s = holeIntegral(l);
-    this.P = (2 * R + 1) ** 2;
-    this.valid = new Uint8Array(w * h);
-    const validList: number[] = [];
-    const targets: number[] = [];
+    this.total = (2 * R + 1) ** 2 * MAX_PIXEL_SSD;
+  }
+
+  /**
+   * SSD between the target patch at (tx, ty) and the source patch at (sx, sy), scaled to
+   * [0, MAX_DIST]; masked or out-of-bounds pixels count as the maximum difference. Stops early
+   * (returning MAX_DIST) once the result cannot be below `cutoff`.
+   */
+  distance(target: Float32Array, src: Level, tx: number, ty: number, sx: number, sy: number, cutoff: number): number {
+    const { w, h, img, mask } = src;
+    const R = this.R;
+    const limit = ((cutoff + 1) * this.total) / MAX_DIST;
+    let s = 0;
+    for (let dy = -R; dy <= R; dy++) {
+      const yt = ty + dy;
+      const ys = sy + dy;
+      for (let dx = -R; dx <= R; dx++) {
+        const xt = tx + dx;
+        const xs = sx + dx;
+        if (xt < 0 || yt < 0 || xt >= w || yt >= h || xs < 0 || ys < 0 || xs >= w || ys >= h || mask[ys * w + xs]) {
+          s += MAX_PIXEL_SSD;
+          continue;
+        }
+        const a = (yt * w + xt) * CHANNELS;
+        const b = (ys * w + xs) * CHANNELS;
+        const d0 = target[a] - img[b];
+        const d1 = target[a + 1] - img[b + 1];
+        const d2 = target[a + 2] - img[b + 2];
+        const d3 = target[a + 3] - img[b + 3];
+        s += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+      }
+      if (s >= limit) return MAX_DIST;
+    }
+    return Math.floor((MAX_DIST * s) / this.total);
+  }
+
+  randomize(f: Nnf): void {
+    for (let i = 0; i < f.w * f.h; i++) {
+      f.sx[i] = Math.floor(this.rand() * f.w);
+      f.sy[i] = Math.floor(this.rand() * f.h);
+    }
+  }
+
+  /** Initial guess from the coarser field: the same relative match, doubled. */
+  upscale(c: Nnf, w: number, h: number): Nnf {
+    const f = newNnf(w, h);
+    for (let y = 0; y < h; y++) {
+      const cy = Math.min(c.h - 1, y >> 1);
+      for (let x = 0; x < w; x++) {
+        const ci = cy * c.w + Math.min(c.w - 1, x >> 1);
+        const i = y * w + x;
+        f.sx[i] = Math.min(w - 1, 2 * c.sx[ci] + (x & 1));
+        f.sy[i] = Math.min(h - 1, 2 * c.sy[ci] + (y & 1));
+      }
+    }
+    return f;
+  }
+
+  /** PatchMatch: alternating scanline propagation plus random search, `passes` times. */
+  minimize(f: Nnf, target: Float32Array, src: Level, passes: number): void {
+    const { w, h } = src;
+    const R = this.R;
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
-        const inside = x >= R && y >= R && x < w - R && y < h - R;
-        if (inside && !holesIn(s, w, x - R, y - R, x + R + 1, y + R + 1)) {
-          this.valid[y * w + x] = 1;
-          validList.push(y * w + x);
+        const i = y * w + x;
+        if (maskedNear(src, x, y, R) === 0) {
+          f.sx[i] = x;
+          f.sy[i] = y;
+          f.d[i] = 0;
+        } else {
+          f.d[i] = this.distance(target, src, x, y, f.sx[i], f.sy[i], MAX_DIST);
         }
-        const x0 = Math.max(0, x - R);
-        const y0 = Math.max(0, y - R);
-        if (holesIn(s, w, x0, y0, Math.min(w, x + R + 1), Math.min(h, y + R + 1))) targets.push(y * w + x);
       }
     }
-    this.validList = Int32Array.from(validList);
-    this.targets = Int32Array.from(targets);
-    this.nnf = new Int32Array(w * h).fill(-1);
-    this.dist = new Float64Array(w * h);
-  }
-
-  randomSource(): number {
-    return this.validList[Math.floor(this.rand() * this.validList.length)];
-  }
-
-  randomInit(): void {
-    for (const t of this.targets) this.nnf[t] = this.randomSource();
-  }
-
-  /** NNF from the coarser level's solution: same relative position, doubled. */
-  upsampleFrom(c: Solver): void {
-    const { w } = this.l;
-    const cw = c.l.w;
-    for (const t of this.targets) {
-      const x = t % w;
-      const y = (t - x) / w;
-      const cs = c.nnf[Math.min(c.l.h - 1, y >> 1) * cw + Math.min(cw - 1, x >> 1)];
-      let s = -1;
-      if (cs >= 0) {
-        const sx = 2 * (cs % cw) + (x & 1);
-        const sy = 2 * Math.floor(cs / cw) + (y & 1);
-        if (sx < w && sy < this.l.h && this.valid[sy * w + sx]) s = sy * w + sx;
-      }
-      this.nnf[t] = s >= 0 ? s : this.randomSource();
-    }
-  }
-
-  /** Sum of squared differences over the patch (target pixels outside the image are skipped). */
-  patchDist(t: number, s: number, cutoff: number): number {
-    const { w, h, img } = this.l;
-    const R = this.R;
-    const tx = t % w;
-    const ty = (t - tx) / w;
-    const sx = s % w;
-    const sy = (s - sx) / w;
-    let d = 0;
-    for (let dy = -R; dy <= R; dy++) {
-      const y = ty + dy;
-      if (y < 0 || y >= h) continue;
-      const trow = y * w;
-      const srow = (sy + dy) * w;
-      for (let dx = -R; dx <= R; dx++) {
-        const x = tx + dx;
-        if (x < 0 || x >= w) continue;
-        const a = (trow + x) * 4;
-        const b = (srow + sx + dx) * 4;
-        const d0 = img[a] - img[b];
-        const d1 = img[a + 1] - img[b + 1];
-        const d2 = img[a + 2] - img[b + 2];
-        const d3 = img[a + 3] - img[b + 3];
-        d += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
-      }
-      if (d >= cutoff) return d;
-    }
-    return d;
-  }
-
-  patchMatch(passes: number): void {
-    const { w, h } = this.l;
-    for (const t of this.targets) this.dist[t] = this.patchDist(t, this.nnf[t], Infinity);
-    const n = this.targets.length;
     for (let pass = 0; pass < passes; pass++) {
-      const fwd = pass % 2 === 0;
-      const dir = fwd ? -1 : 1;
-      for (let k = 0; k < n; k++) {
-        const t = this.targets[fwd ? k : n - 1 - k];
-        const tx = t % w;
-        const ty = (t - tx) / w;
-        const tryCand = (s: number) => {
-          if (s < 0 || !this.valid[s] || s === this.nnf[t]) return;
-          const d = this.patchDist(t, s, this.dist[t]);
-          if (d < this.dist[t]) {
-            this.dist[t] = d;
-            this.nnf[t] = s;
-          }
-        };
-        // Propagation: a neighbour's match, shifted back by the same step.
-        if (tx + dir >= 0 && tx + dir < w) {
-          const ns = this.nnf[t + dir];
-          if (ns >= 0) {
-            const sx = (ns % w) - dir;
-            if (sx >= 0 && sx < w) tryCand(ns - dir);
-          }
-        }
-        if (ty + dir >= 0 && ty + dir < h) {
-          const ns = this.nnf[t + dir * w];
-          if (ns >= 0) tryCand(ns - dir * w);
-        }
-        // Random search in shrinking windows around the current best.
-        for (let r = Math.max(w, h); r >= 1; r = Math.floor(r / 2)) {
-          const s = this.nnf[t];
-          const sx = (s % w) + Math.round((this.rand() * 2 - 1) * r);
-          const sy = Math.floor(s / w) + Math.round((this.rand() * 2 - 1) * r);
-          if (sx >= 0 && sy >= 0 && sx < w && sy < h) tryCand(sy * w + sx);
-        }
-      }
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (f.d[y * w + x] > 0) this.improve(f, target, src, x, y, 1);
+      for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) if (f.d[y * w + x] > 0) this.improve(f, target, src, x, y, -1);
     }
   }
 
-  /** Each hole pixel becomes the similarity-weighted average of what the overlapping patches propose. */
-  vote(): void {
-    const { w, h, img, hole } = this.l;
+  private improve(f: Nnf, target: Float32Array, src: Level, x: number, y: number, dir: number): void {
+    const { w, h } = src;
+    const i = y * w + x;
+    const tryAt = (sx: number, sy: number) => {
+      if (sx < 0 || sy < 0 || sx >= w || sy >= h) return;
+      const d = this.distance(target, src, x, y, sx, sy, f.d[i]);
+      if (d < f.d[i]) {
+        f.sx[i] = sx;
+        f.sy[i] = sy;
+        f.d[i] = d;
+      }
+    };
+    // Propagation: the already visited neighbour's match, shifted by the same step.
+    const px = x - dir;
+    if (px >= 0 && px < w) tryAt(f.sx[i - dir] + dir, f.sy[i - dir]);
+    const py = y - dir;
+    if (py >= 0 && py < h) tryAt(f.sx[i - dir * w], f.sy[i - dir * w] + dir);
+    for (let r = Math.max(w, h); r >= 1; r >>= 1) {
+      const sx = Math.max(0, Math.min(w - 1, f.sx[i] + Math.floor(this.rand() * (2 * r + 1)) - r));
+      const sy = Math.max(0, Math.min(h - 1, f.sy[i] + Math.floor(this.rand() * (2 * r + 1)) - r));
+      tryAt(sx, sy);
+    }
+  }
+
+  /**
+   * Expectation step: every pixel becomes the similarity-weighted average of the source pixels that
+   * the overlapping patches put on it. With `fine`, the votes come from the next finer source
+   * (coordinates ×2) and fill `out` at that size.
+   */
+  vote(f: Nnf, src: Level, out: Float32Array, fine?: Level): void {
+    const { w, h } = src;
     const R = this.R;
-    const acc = new Float64Array(w * h * 4);
-    const wsum = new Float64Array(w * h);
-    let mean = 0;
-    for (const t of this.targets) mean += this.dist[t] / this.P;
-    mean = mean / Math.max(1, this.targets.length) + 1e-6;
-    for (const t of this.targets) {
-      const s = this.nnf[t];
-      const wt = Math.exp(-this.dist[t] / this.P / (2 * mean));
-      const tx = t % w;
-      const ty = (t - tx) / w;
-      const sx = s % w;
-      const sy = (s - sx) / w;
-      for (let dy = -R; dy <= R; dy++) {
-        const y = ty + dy;
-        if (y < 0 || y >= h) continue;
-        for (let dx = -R; dx <= R; dx++) {
-          const x = tx + dx;
-          if (x < 0 || x >= w) continue;
-          const q = y * w + x;
-          if (!hole[q]) continue;
-          const b = ((sy + dy) * w + sx + dx) * 4;
-          for (let c = 0; c < 4; c++) acc[q * 4 + c] += wt * img[b + c];
-          wsum[q] += wt;
+    const from = fine ?? src;
+    const scale = fine ? 2 : 1;
+    const acc = new Float64Array(from.w * from.h * CHANNELS);
+    const wsum = new Float64Array(from.w * from.h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (maskedNear(src, x, y, 2 * R) === 0) {
+          // Every overlapping patch is pinned to itself: the vote is the source pixel.
+          for (let uy = 0; uy < scale; uy++) {
+            for (let ux = 0; ux < scale; ux++) {
+              const fx = scale * x + ux;
+              const fy = scale * y + uy;
+              if (fx >= from.w || fy >= from.h || from.mask[fy * from.w + fx]) continue;
+              const o = fy * from.w + fx;
+              for (let c = 0; c < CHANNELS; c++) acc[o * CHANNELS + c] = from.img[o * CHANNELS + c];
+              wsum[o] = 1;
+            }
+          }
+          continue;
+        }
+        for (let dy = -R; dy <= R; dy++) {
+          const qy = y + dy;
+          if (qy < 0 || qy >= h) continue;
+          for (let dx = -R; dx <= R; dx++) {
+            const qx = x + dx;
+            if (qx < 0 || qx >= w) continue;
+            const q = qy * w + qx;
+            const sx = f.sx[q] - dx;
+            const sy = f.sy[q] - dy;
+            if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+            const wt = SIMILARITY[f.d[q]];
+            for (let uy = 0; uy < scale; uy++) {
+              for (let ux = 0; ux < scale; ux++) {
+                const tx = scale * x + ux;
+                const ty = scale * y + uy;
+                const fx = scale * sx + ux;
+                const fy = scale * sy + uy;
+                if (tx >= from.w || ty >= from.h || fx >= from.w || fy >= from.h) continue;
+                const s = fy * from.w + fx;
+                if (from.mask[s]) continue;
+                const o = ty * from.w + tx;
+                for (let c = 0; c < CHANNELS; c++) acc[o * CHANNELS + c] += wt * from.img[s * CHANNELS + c];
+                wsum[o] += wt;
+              }
+            }
+          }
         }
       }
     }
-    for (let q = 0; q < w * h; q++) {
-      if (!hole[q] || !wsum[q]) continue;
-      for (let c = 0; c < 4; c++) img[q * 4 + c] = acc[q * 4 + c] / wsum[q];
+    for (let o = 0; o < from.w * from.h; o++) {
+      if (!wsum[o]) continue;
+      for (let c = 0; c < CHANNELS; c++) out[o * CHANNELS + c] = acc[o * CHANNELS + c] / wsum[o];
     }
-  }
-
-  /** Votes need distances: computes them for the current NNF and image. */
-  refreshDistances(): void {
-    for (const t of this.targets) this.dist[t] = this.patchDist(t, this.nnf[t], Infinity);
   }
 }
 
-/** Returns a copy of `rgba` with the pixels where `hole` is 1 filled from the rest of the image. */
-export function inpaint(rgba: Uint8ClampedArray | Uint8Array, w: number, h: number, hole: Uint8Array, opts: InpaintOptions = {}): Uint8ClampedArray {
-  const R = opts.patchRadius ?? 3;
-  const rand = mulberry32(opts.seed ?? 1);
-  const out = new Uint8ClampedArray(rgba);
-  if (!hole.some(Boolean)) return out;
-  const base: Level = { w, h, img: Float32Array.from(rgba), hole };
-  const levels = [base];
-  for (;;) {
-    const l = levels[levels.length - 1];
-    // Stop once the hole is about patch-sized or the image too small for useful patches.
-    if (Math.min(l.w, l.h) < 4 * (2 * R + 1) || holeExtent(l) <= 2 * R + 1) break;
-    const next = downsample(l);
-    if (new Solver(next, R, rand).validList.length === 0) break;
-    levels.push(next);
+/** Pixels whose patch holds no masked pixel are taken from the source as they are. */
+function copyFar(target: Float32Array, src: Level, R: number): void {
+  for (let y = 0; y < src.h; y++) {
+    for (let x = 0; x < src.w; x++) {
+      if (maskedNear(src, x, y, R)) continue;
+      const i = (y * src.w + x) * CHANNELS;
+      for (let c = 0; c < CHANNELS; c++) target[i + c] = src.img[i + c];
+    }
   }
+}
 
-  let prev: Solver | undefined;
-  for (let i = levels.length - 1; i >= 0; i--) {
-    const s = new Solver(levels[i], R, rand);
-    if (!s.validList.length) throw new Error('Not enough surrounding pixels to fill the selection from');
-    if (prev) {
-      s.upsampleFrom(prev);
-      s.refreshDistances();
-      s.vote();
-    } else {
-      diffuseFill(levels[i]);
-      s.randomInit();
+function upscaleImage(img: Float32Array, cw: number, ch: number, w: number, h: number): Float32Array {
+  const out = new Float32Array(w * h * CHANNELS);
+  for (let y = 0; y < h; y++) {
+    const cy = Math.min(ch - 1, y >> 1);
+    for (let x = 0; x < w; x++) {
+      const ci = (cy * cw + Math.min(cw - 1, x >> 1)) * CHANNELS;
+      for (let c = 0; c < CHANNELS; c++) out[(y * w + x) * CHANNELS + c] = img[ci + c];
     }
-    const em = i === 0 ? 2 : 4;
-    for (let k = 0; k < em; k++) {
-      s.patchMatch(2);
-      s.vote();
-    }
-    prev = s;
-  }
-  for (let q = 0; q < w * h; q++) {
-    if (!hole[q]) continue;
-    for (let c = 0; c < 4; c++) out[q * 4 + c] = Math.round(base.img[q * 4 + c]);
   }
   return out;
 }
 
-/** Area worth giving the solver: the hole bounds plus a margin (at least `minMargin`), clamped to w×h. */
-export function contextRect(
-  hole: { x: number; y: number; w: number; h: number },
-  w: number,
-  h: number,
-  minMargin = 24,
-): { x: number; y: number; w: number; h: number } {
-  const m = Math.max(minMargin, Math.round(Math.max(hole.w, hole.h) * 0.75));
-  const x0 = Math.max(0, hole.x - m);
-  const y0 = Math.max(0, hole.y - m);
-  const x1 = Math.min(w, hole.x + hole.w + m);
-  const y1 = Math.min(h, hole.y + hole.h + m);
+/**
+ * Returns a copy of `rgba` (w×h) with the pixels where `mask` is non-zero synthesised from the
+ * rest of the image. Pixels farther than the patch radius from the mask are returned unchanged;
+ * those closer may be blended to hide the seam.
+ */
+export function inpaint(rgba: Uint8ClampedArray | Uint8Array, w: number, h: number, mask: Uint8Array, opts: InpaintOptions = {}): Uint8ClampedArray {
+  const R = opts.patchRadius ?? 4;
+  const out = new Uint8ClampedArray(rgba);
+  const bin = new Uint8Array(w * h);
+  for (let i = 0; i < bin.length; i++) bin[i] = mask[i] ? 1 : 0;
+  const base = makeLevel(w, h, Float32Array.from(rgba), bin);
+  const masked = maskedCount(base);
+  if (!masked) return out;
+  if (masked === w * h) throw new Error('Nothing to fill from: the whole area is masked');
+
+  const pyramid = [base];
+  for (let l = base; l.w > R && l.h > R && maskedCount(l) > 0; ) {
+    l = downsample(l);
+    pyramid.push(l);
+  }
+  if (pyramid.length < 2) throw new Error('The area is too small for this patch radius');
+
+  const m = new Matcher(R, mulberry32(opts.seed ?? 1));
+  const top = pyramid.length - 1;
+  let target: Float32Array = Float32Array.from(pyramid[top].img);
+  let nnf = newNnf(pyramid[top].w, pyramid[top].h);
+  m.randomize(nnf);
+  for (let level = top; level > 0; level--) {
+    const src = pyramid[level];
+    if (level < top) nnf = m.upscale(nnf, src.w, src.h);
+    const emIters = Math.min(2 * level, 4);
+    const passes = Math.min(5, 1 + level);
+    for (let em = 1; em <= emIters; em++) {
+      copyFar(target, src, R);
+      m.minimize(nnf, target, src, passes);
+      if (em === emIters) {
+        // The last vote of a level reads the finer source instead of upscaling a blurrier target.
+        const fine = pyramid[level - 1];
+        const next = upscaleImage(target, src.w, src.h, fine.w, fine.h);
+        m.vote(nnf, src, next, fine);
+        target = next;
+      } else {
+        m.vote(nnf, src, target);
+      }
+    }
+  }
+  copyFar(target, base, R);
+  for (let i = 0; i < out.length; i++) out[i] = Math.round(target[i]);
+  return out;
+}
+
+/**
+ * The working region for a mask with bounding box `box`: padded on each side by
+ * (1 + accuracy/25) times the box size, clipped to w×h. It is also the only source of patches.
+ */
+export function patchRect(box: Rect, accuracy: number, w: number, h: number): Rect {
+  const k = 1 + Math.floor(accuracy / 25);
+  const x0 = Math.max(0, box.x - k * box.w);
+  const y0 = Math.max(0, box.y - k * box.h);
+  const x1 = Math.min(w, box.x + box.w + k * box.w);
+  const y1 = Math.min(h, box.y + box.h + k * box.h);
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
